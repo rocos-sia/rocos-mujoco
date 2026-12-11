@@ -6,13 +6,11 @@
 
 ## 与 rocos-app 共用配置
 
-rocos-app 的 `config/robots/talon/hardware.yaml` 与本仓库的 `config/talon/hardware.yaml` 在本次核对时只有文件头的模型来源注释不同：7 个驱动的 ID、关节名称、`torque_source`、限位、换算参数和 PDO 名称全部一致。文件名和存放目录不影响解析，无需转换格式。
+Talon 的随仓 `config/talon/hardware.yaml` 与 rocos-resources 的新版配置一致，可直接与 rocos-app 共用。启动模板通过 `hardware_config: ../hardware.yaml` 引用同目录型号资源；两端应指向同一份硬件配置。
 
-[Talon 启动配置](../config/talon/mjcf/mujoco.yaml) 通过 `hardware_config: ../hardware.yaml` 引用 Talon 目录的硬件配置，MuJoCo 场景由同目录的 `scene.xml` 加载。rocos-app 的机器人配置也可引用同一份 `hardware.yaml`；两端共用一个 Talon 目录时应确保最终指向同一文件。
+位置、速度、驱动力矩、负载力矩使用四套独立比例，见 2.2。旧版 `cnt_per_unit` 已迁移为 `pos_per_unit`；仿真器明确拒绝旧字段（包括新旧混用），不再回退为 1 count/rad。每个 driver 必须显式声明 `transform.pos_per_unit`。
 
-`torque_source` **需要保留**：rocos-app 的 `Hardware::GetJointLoadTorque()` 根据它选择关节负载力矩反馈通道，`load_torque` 使用 `load_torque_value`（int16，按 `torque_per_unit` 换算），`secondary_position` 使用 `secondary_position_value`（int32，按位置计数公式换算）。Talon 的 `hardware.yaml` 已为全部 7 轴配置 `load_torque`，无需重复添加或修改。
-
-MuJoCo 当前同时发布驱动力矩和负载力矩，二者数值相同，因此 Talon 的 `load_torque` 配置可直接共用。仿真器不读取 `torque_source`，且辅助位置反馈仍是位置计数；若将共用配置改为 `secondary_position`，rocos-app 会把位置解码成负载力矩，当前仿真不支持这种力矩通道复用。
+`torque_source: load_torque` 从 int16 负载力矩 PDO 解码；`secondary_position` 从 int32 辅助位置 PDO 解码。配置 `transform.sensor_torque` 时模拟该通道的标定电压（mV）反馈；两种力矩反馈均来自模型总作用力矩，而非独立物理传感器。
 
 两端对省略 PDO 字段的处理有所不同：rocos-app 只绑定配置了非空名称的字段；仿真器在 `inputs` / `outputs` 段存在时会为省略的已知字段补默认名称（见第 3 节）。这些额外 PDO 不妨碍 Talon 按名称绑定已配置字段。
 
@@ -30,7 +28,7 @@ MuJoCo 当前同时发布驱动力矩和负载力矩，二者数值相同，因�
 
 `id` 不等于关节数组索引，也不等于启动配置中的 `ecat_id`。当前实现按 `driver`、`ft_sensor`、`io` 分类生成从站元数据；同类设备保持 YAML 中的出现顺序，不按 `id` 排序。
 
-硬件配置没有像启动配置那样的完整未知字段检查。拼错字段可能被忽略或回退到默认值；类型转换错误则会报告 YAML 解析失败。
+driver 的 transform 映射拒绝未知键、重复键、缺失位置倍率及非有限/零倍率。其他硬件字段仍按各自规则解析。
 
 ## 2. driver：关节驱动器
 
@@ -39,51 +37,46 @@ MuJoCo 当前同时发布驱动力矩和负载力矩，二者数值相同，因�
 | 字段 | 类型 | 缺省值 | 含义 |
 | --- | --- | --- | --- |
 | `joint_name` | 字符串 | `joint_<id>` | MuJoCo 模型中的关节名称，区分大小写；建议始终显式填写。 |
-| `transform` | 映射 | 各数值使用下表默认值 | PDO 原始计数与模型物理量之间的换算参数。 |
+| `transform` | 映射 | 必填（至少 pos_per_unit） | PDO 原始计数与模型物理量之间的换算参数。 |
 | `inputs` | 映射 | 整段缺失时不生成输入 PDO | 支持字段见 3.2。 |
 | `outputs` | 映射 | 整段缺失时不生成输出 PDO | 支持字段见 3.3。 |
 
-程序按 `joint_name` 查询关节，并从模型中取得自由度索引。名称不存在时，当前实现仍保留该驱动条目，启动日志中的 `mj_id` 为 `-1`；该条目不施加控制，物理反馈按零值进行计数换算。应在使用前确认所有驱动的 `mj_id` 都有效。
-
-当前共享内存驱动控制路径面向单自由度 `hinge` / `slide` 关节，并使用自由度索引访问 `qpos` 和 `ctrl`。模型需要满足位置索引与自由度索引对应，且每个被控自由度有同索引、符合位置目标控制语义的执行器。仅填写 `joint_name` 不会自动查找或重排执行器。
-
-包含 `free` / `ball` 关节或不同执行器排列的模型，不应直接假定该控制映射成立。侧栏能显示多自由度关节的数据，不代表共享内存驱动控制路径已支持相同映射。
+程序按 `joint_name` 查询模型中的单自由度 hinge/slide 关节，分别解析 qpos、DOF 和关节执行器索引；找不到关节或恰好一个对应执行器会拒绝初始化。执行器应符合位置目标控制语义。模型中的其他自由度不代表已实现共享内存多自由度驱动。
 
 ### 2.2 transform：单位换算
 
-| 字段 | 类型 | 默认值 | 含义与填写要求 |
+| 字段 | 类型 | 默认值 | 含义 |
 | --- | --- | --- | --- |
-| `cnt_per_unit` | 数值 | `1.0` | 每单位位置的计数，旋转关节按 rad，滑动关节按 m；必须配置为有限非零值。 |
-| `ratio` | 数值 | `1.0` | 位置、速度换算倍率；必须为有限非零值，与控制端的倍率定义保持一致。 |
-| `offset_pos_cnt` | 32 位整数 | `0` | 位置零点的计数偏移；当前速度反馈也会加上此偏移，详见下方公式。 |
-| `torque_per_unit` | 数值 | `1.0` | 单位关节力矩或力对应的原始数值倍率；旋转关节按 N·m，滑动关节按 N；必须为有限非零值。 |
-| `user_unit_name` | 字符串 | 不参与读取 | 示例中的说明性字段，通常填写 `rad` 或 `m`；不会触发单位转换。 |
+| `pos_per_unit` | 数值 | **必填** | 每 rad/m 位置码值；旧 `cnt_per_unit` 拒绝加载。 |
+| `vel_per_unit` | 数值 | pos_per_unit | 每 rad/s 或 m/s 速度码值。 |
+| `ratio` | 数值 | 1.0 | 位置、速度传动倍率，可为负数。 |
+| `offset_pos_cnt` | int32 | 0 | 仅位置零点偏移，不作用于速度。 |
+| `torque_per_unit` | 数值 | 1.0 | 驱动力矩原始计数/N·m（或 N）。 |
+| `load_torque_per_unit` | 数值 | 1.0 | 负载力矩原始计数/N·m（或 N）。 |
+| `sensor_torque` | 映射 | 未配置 | 可选辅助位置通道标定 `{offset_mv, nm_per_mv}`。 |
+| `user_unit_name` | 字符串 | 说明性字段 | rad 或 m；不会改变物理单位。 |
 
-非零、有限的倍率是正确配置要求，当前解析器没有主动校验这些条件。不要依赖错误配置在加载阶段一定被拒绝。
-
-令 `C = cnt_per_unit`、`R = ratio`、`O = offset_pos_cnt`、`T = torque_per_unit`。当前换算行为如下，`trunc` 表示向零截断，所有整数转换都要求结果处于目标类型可表示范围内：
+倍率及组合位置/速度倍率必须有限且非零。令 P=pos_per_unit、V=vel_per_unit、R=ratio、O=offset_pos_cnt、T=torque_per_unit、L=load_torque_per_unit：
 
 ```text
-目标位置：q_target   = (target_position - O) / C / R
-目标速度：v_target   = target_velocity / C / R
-目标力矩：tau_target = target_torque / T
+目标位置 = (target_position - O) / P / R
+目标速度 = target_velocity / V / R
+目标力矩 = target_torque / T
 
-位置反馈：position_actual_value = trunc(q * C * R) + O
-速度反馈：velocity_actual_value = trunc(v * C * R) + O
-力矩反馈：torque_actual_value   = trunc(tau * T)
+position_actual_value = round(q * P * R) + O
+velocity_actual_value = round(v * V * R)
+torque_actual_value   = round(tau * T)
+load_torque_value     = round(tau * L)
 ```
 
-其中 `tau = qfrc_actuator + qfrc_applied`，与仿真器当前反馈口径一致；它不是单独的力传感器测量值。`load_torque_value` 与 `torque_actual_value` 相同；次级位置、速度分别复制对应的主反馈。
+其中 `tau = qfrc_actuator + qfrc_applied`。无传感器标定且 torque_source 为 load_torque 时，辅助位置复制主位置；torque_source 为 secondary_position 时，辅助位置反馈 round(tau * L)；配置传感器标定时辅助位置反馈 round(offset_mv + tau / nm_per_mv)。辅助速度复制主速度。
 
-特别注意：当前**速度反馈带 `O`，目标速度不减 `O`**。这是现有协议实现行为，不应按常规速度无零偏的假设另行解码。原始位置/速度为 `int32`，力矩为 `int16`，代码没有饱和裁剪；配置倍率时需保证全工作范围可表示。
-
-旋转关节使用 rad、rad/s、N·m；滑动关节使用 m、m/s、N。`user_unit_name: deg` 不会让程序自动把角度转换为弧度。
+位置/速度超出 int32 码值范围时拒绝转换；驱动与负载力矩反馈按最近整数取整、饱和至对应 int16/int32 码值范围，避免回绕。旋转关节使用 rad、rad/s、N·m，滑动关节使用 m、m/s、N。
 
 ### 2.3 示例中存在但仿真器不读取的字段
 
 | 字段 | 示例约定 | 当前仿真行为 |
 | --- | --- | --- |
-| `torque_source` | 例如 `load_torque` | 不读取；不会改变上述力矩反馈来源。 |
 | `limit.lower` / `limit.upper` | 位置下限/上限，rad 或 m | 不用于限制仿真命令。 |
 | `limit.vel` | 速度上限，rad/s 或 m/s | 不用于限制仿真命令。 |
 | `limit.acc` | 加速度上限，rad/s² 或 m/s² | 不用于限制仿真命令。 |
@@ -128,8 +121,8 @@ outputs:
 | `position_actual_value` | `Position actual value` | `int32` / 4 | 位置计数。 |
 | `velocity_actual_value` | `Velocity actual value` | `int32` / 4 | 速度计数，包含当前实现的偏移规则。 |
 | `torque_actual_value` | `Torque actual value` | `int16` / 2 | 力矩或力的原始值。 |
-| `load_torque_value` | `Analog Input 1` | `int16` / 2 | 同 `torque_actual_value`。 |
-| `secondary_position_value` | `Auxiliary position actual value` | `int32` / 4 | 同主位置反馈。 |
+| `load_torque_value` | `Analog Input 1` | `int16` / 2 | 负载力矩计数（独立倍率）。 |
+| `secondary_position_value` | `Auxiliary position actual value` | `int32` / 4 | 位置或负载力矩/标定电压，见 2.2。 |
 | `secondary_velocity_value` | `Secondary velocity value` | `int32` / 4 | 同主速度反馈。 |
 | `digital_inputs` | `Digital Inputs` | `int32` / 4 | 固定写零。 |
 | `digital_outputs` | `Digital Outputs` | `int32` / 4 | 固定写零，不回显输出命令。 |
@@ -205,7 +198,9 @@ hardware:
     type: driver
     joint_name: joint_1
     transform:
-      cnt_per_unit: 156455.678
+      pos_per_unit: 156455.678
+      vel_per_unit: 156455.678
+      load_torque_per_unit: 1.0
       ratio: 1.0
       offset_pos_cnt: 0
       torque_per_unit: 1.0
@@ -242,7 +237,7 @@ hardware:
     outputs: {}
 ```
 
-滑动关节的 `cnt_per_unit` 按每米计数配置，`torque_per_unit` 按每牛顿原始数值倍率配置，并将说明性字段 `user_unit_name` 填为 `m`。
+滑动关节的 `pos_per_unit` 按每米计数配置，`torque_per_unit` 按每牛顿原始数值倍率配置，并将说明性字段 `user_unit_name` 填为 `m`。
 
 ## 7. 配置边界与排查
 
@@ -258,6 +253,6 @@ hardware:
 - **`YAML parse`**：文件无法读取、YAML 语法错误或字段类型无法转换。
 - **驱动存在但没有动作**：检查关节名称、执行器索引对应关系、控制字使能状态与控制模式。
 - **控制端找不到 PDO**：检查名称大小写和空格；确认没有将字段设为 `""`，也没有省略整个方向段。
-- **位置、速度偏移异常**：两端核对 `cnt_per_unit`、`ratio`、`offset_pos_cnt`，特别是速度反馈的偏移约定。
+- **位置、速度偏移异常**：两端核对 `pos_per_unit`、`vel_per_unit`、`ratio`、`offset_pos_cnt`；速度不带位置偏移。
 - **力矩数值异常**：核对 `torque_per_unit` 和 `int16` 表示范围；旋转关节用 N·m，滑动关节用 N。
 - **FT / IO 始终为零**：这是当前实现的占位行为，不代表通过增加通道数或修改 PDO 名称就能启用测量。

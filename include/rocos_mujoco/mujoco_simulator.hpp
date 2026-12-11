@@ -136,9 +136,9 @@ private:
     void updateCycleStats();
 
     // ---- Unit conversions ---------------------------------------------
-    double  cntToUnit(double cnt, double cnt_per_unit, double ratio,
+    double  cntToUnit(double cnt, double counts_per_unit, double ratio,
                        int32_t offset_pos_cnt = 0) const;
-    int32_t unitToCnt(double unit, double cnt_per_unit, double ratio,
+    int32_t unitToCnt(double unit, double counts_per_unit, double ratio,
                       int32_t offset_pos_cnt = 0, bool nearest = false) const;
     double  torqueToUnit(int16_t raw, double torque_per_unit) const;
 
@@ -167,8 +167,14 @@ private:
         std::string joint_name;
         int         pd_input_base  = 0;
         int         pd_output_base = 0;
-        double      cnt_per_unit    = 1.0;
+        double      pos_per_unit    = 1.0;
+        double      vel_per_unit    = 1.0;
         double      torque_per_unit = 1.0;
+        double      load_torque_per_unit = 1.0;
+        bool        torque_from_secondary = false;
+        bool        sensor_torque_calibrated = false;
+        double      sensor_offset_mv = 0.0;
+        double      sensor_nm_per_mv = 0.0;
         double      ratio           = 1.0;
         int32_t     offset_pos_cnt  = 0;
         SlavePdoLayout pdo;            ///< dynamic PDO layout from YAML

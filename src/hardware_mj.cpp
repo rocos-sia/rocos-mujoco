@@ -209,7 +209,6 @@ bool HardwareMJ::init() {
 }
 
 void HardwareMJ::close() {
-    if (!running_.load()) return;
     running_.store(false);
     if (render_thread_.joinable()) render_thread_.join();
 }
@@ -318,48 +317,25 @@ void HardwareMJ::renderLoop() {
     }
 
     while (!glfwWindowShouldClose(window_) && running_.load()) {
+        std::unique_lock<std::mutex> physics_lock(mtx_);
         if (physics_enabled_.load()) {
-            // 独立模式：渲染线程同时负责物理和控制。
-            // 使用 d_->ctrl 驱动内置 actuator（遵循 RoboChargeX 模式）。
-            // ctrl 按执行器索引，cmd_pos_ 按 DOF 索引 —— 取更小的那个。
-            {
-                std::lock_guard<std::mutex> lk(mtx_);
-                int nact = std::min(m_->nu, static_cast<int>(cmd_pos_.size()));
-                for (int i = 0; i < nact; ++i) {
-                    d_->ctrl[i] = cmd_pos_[i];
-                }
-            }
-
+            // Standalone mode: the render thread also owns physics.
+            const int nact = std::min(m_->nu, static_cast<int>(cmd_pos_.size()));
+            for (int i = 0; i < nact; ++i) d_->ctrl[i] = cmd_pos_[i];
             if (dyn_) mj_step(m_, d_);
-            else      mj_forward(m_, d_);
-
-            {
-                std::lock_guard<std::mutex> lk(mtx_);
-                for (int i = 0; i < nv_ && i < m_->nv; ++i) {
-                    sim_pos_[i] = d_->qpos[i];
-                    sim_vel_[i] = d_->qvel[i];
-                    sim_trq_[i] = d_->qfrc_applied[i];
-                }
-            }
+            else mj_forward(m_, d_);
         } else {
-            // 外部驱动模式：物理由 MujocoSimulator::step() 同步执行。
-            // 渲染线程只从 cmd_pos_ 获取显示位姿，做 mj_forward 更新场景。
-            // mj_forward 必须在锁内执行 —— 与 MujocoSimulator::step() 竞争 d_。
-            {
-                std::lock_guard<std::mutex> lk(mtx_);
-                int nq = std::min(m_->nq, static_cast<int>(cmd_pos_.size()));
-                for (int i = 0; i < nq; ++i) {
-                    d_->qpos[i] = cmd_pos_[i];
-                }
-                mj_forward(m_, d_);  // 仅前向运动学，不做动力学积分
-            }
+            // External mode: never overwrite the simulator's qpos with
+            // cmd_pos_. Recompute transforms on the authoritative state only.
+            mj_forward(m_, d_);
         }
-
-        {
-            std::lock_guard<std::mutex> lock(mtx_);
-            menu_->Update(m_, d_, &opt_);
-            mjv_updateScene(m_, d_, &opt_, nullptr, &cam_, mjCAT_ALL, &scn_);
+        for (int i = 0; i < nv_ && i < m_->nv; ++i) {
+            sim_pos_[i] = d_->qpos[i];
+            sim_vel_[i] = d_->qvel[i];
+            sim_trq_[i] = d_->qfrc_actuator[i] + d_->qfrc_applied[i];
         }
+        menu_->Update(m_, d_, &opt_);
+        mjv_updateScene(m_, d_, &opt_, nullptr, &cam_, mjCAT_ALL, &scn_);
         menu_->ApplyTransparency(m_, &scn_);
 
         // ---- 外力可视化 ----------------------------------------------------
@@ -403,6 +379,7 @@ void HardwareMJ::renderLoop() {
             }
         }
 
+        physics_lock.unlock();  // No physics access during OpenGL rendering.
         int framebuffer_width, framebuffer_height;
         glfwGetFramebufferSize(window_, &framebuffer_width, &framebuffer_height);
         mjr_render(mjrRect{0, 0, framebuffer_width, framebuffer_height}, &scn_, &con_);
@@ -440,6 +417,8 @@ void HardwareMJ::renderLoop() {
 
     // ---- 5. 清理 ---------------------------------------------------------
     ready_.store(false);
+    running_.store(false);
+    std::lock_guard<std::mutex> physics_lock(mtx_);
     glDeleteTextures(1, &logo.id);
     menu_.reset();
     mjv_freeScene(&scn_);
@@ -682,6 +661,7 @@ void HardwareMJ::fillRobotData(RobotData &rd) {
 
 void HardwareMJ::cbKeyboard(GLFWwindow *w, int key, int, int act, int /*mods*/) {
     auto *p = static_cast<HardwareMJ *>(glfwGetWindowUserPointer(w));
+    std::lock_guard<std::mutex> physics_lock(p->mtx_);
     if (act != GLFW_PRESS && act != GLFW_REPEAT) return;
     if (key == GLFW_KEY_TAB && act == GLFW_REPEAT) return;
     if (p->menu_ && p->menu_->HandleEvent(w, mjEVENT_KEY, 0, 0, 0, key)) return;
@@ -714,6 +694,7 @@ void HardwareMJ::cbKeyboard(GLFWwindow *w, int key, int, int act, int /*mods*/) 
 
 void HardwareMJ::cbMouseButton(GLFWwindow *w, int btn, int act, int) {
     auto *p = static_cast<HardwareMJ *>(glfwGetWindowUserPointer(w));
+    std::lock_guard<std::mutex> physics_lock(p->mtx_);
     if (p->menu_ && p->menu_->HandleEvent(
             w, act == GLFW_PRESS ? mjEVENT_PRESS : mjEVENT_RELEASE, btn)) return;
 
@@ -844,6 +825,7 @@ void HardwareMJ::cbMouseButton(GLFWwindow *w, int btn, int act, int) {
 
 void HardwareMJ::cbMouseMove(GLFWwindow *w, double x, double y) {
     auto *p = static_cast<HardwareMJ *>(glfwGetWindowUserPointer(w));
+    std::lock_guard<std::mutex> physics_lock(p->mtx_);
     if (p->menu_ && p->menu_->HandleEvent(w, mjEVENT_MOVE)) return;
     if (!p->m_) return;
     if (!p->btn_left_ && !p->btn_right_ && !p->btn_middle_ &&
@@ -911,6 +893,7 @@ void HardwareMJ::cbMouseMove(GLFWwindow *w, double x, double y) {
 
 void HardwareMJ::cbScroll(GLFWwindow *w, double xoff, double yoff) {
     auto *p = static_cast<HardwareMJ *>(glfwGetWindowUserPointer(w));
+    std::lock_guard<std::mutex> physics_lock(p->mtx_);
     if (p->menu_ && p->menu_->HandleEvent(w, mjEVENT_SCROLL, 0, xoff, yoff)) return;
     if (!p->m_) return;
 

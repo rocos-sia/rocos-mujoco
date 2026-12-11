@@ -156,7 +156,9 @@ if(BUILD_TESTING)
     target_link_libraries(mujoco_shm_test PRIVATE rocos_mujoco Threads::Threads)
     target_compile_definitions(mujoco_shm_test PRIVATE
         ROCOS_MUJOCO_VERSION_FULL="${ROCOS_MUJOCO_VERSION}")
-    add_test(NAME mujoco_shm_v2 COMMAND mujoco_shm_test)
+    add_test(NAME mujoco_shm_v2 COMMAND mujoco_shm_test
+        "${CMAKE_CURRENT_SOURCE_DIR}/config/talon/mjcf/scene.xml"
+        "${CMAKE_CURRENT_SOURCE_DIR}/config/talon/hardware.yaml")
     set_tests_properties(mujoco_shm_v2 PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
 endif()
 

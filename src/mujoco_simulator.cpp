@@ -23,6 +23,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_set>
 
 #ifdef ROCOS_MUJOCO_ENABLE_VISUALIZATION
 #include "rocos_mujoco/hardware_mj.hpp"
@@ -118,6 +119,15 @@ const PdoFieldTemplate DRIVE_INPUT_FIELDS[] = {
 };
 constexpr int DRIVE_INPUT_COUNT =
     sizeof(DRIVE_INPUT_FIELDS) / sizeof(DRIVE_INPUT_FIELDS[0]);
+
+template <typename Raw>
+Raw encodeTorqueCount(double value) {
+    if (!std::isfinite(value))
+        throw std::out_of_range("Nonfinite torque feedback");
+    return static_cast<Raw>(std::clamp(std::round(value),
+        static_cast<double>(std::numeric_limits<Raw>::min()),
+        static_cast<double>(std::numeric_limits<Raw>::max())));
+}
 
 // ---- Drive (CiA 402) output fields ---------------------------------------
 const PdoFieldTemplate DRIVE_OUTPUT_FIELDS[] = {
@@ -312,6 +322,8 @@ bool MujocoSimulator::initialize() {
     if (visualize_) {
 #ifdef ROCOS_MUJOCO_ENABLE_VISUALIZATION
         visualizer_ = new HardwareMJ(urdf_path_, /*dyn=*/true);
+        // The simulator owns physics from initialization onward.
+        visualizer_->setPhysicsEnabled(false);
         if (!visualizer_->init()) {
             std::cerr << "\033[1;31m[ERROR]\033[0m HardwareMJ init failed\n";
             return false;
@@ -334,6 +346,26 @@ bool MujocoSimulator::initialize() {
         }
         std::cout << "\033[1;32m[INFO]\033[0m MuJoCo model loaded ("
                   << m_->nq << " DOFs, " << m_->nu << " actuators)\n";
+    }
+
+    // One physics step per PDO cycle; use the same clock in both modes.
+    if (!std::isfinite(cycle_time_us_) || cycle_time_us_ < 1.0 ||
+        cycle_time_us_ > std::numeric_limits<uint32_t>::max()) {
+        std::cerr << "[ERROR] Invalid simulation cycle time\n";
+        return false;
+    }
+    {
+#ifdef ROCOS_MUJOCO_ENABLE_VISUALIZATION
+        std::unique_lock<std::mutex> lock;
+        if (visualizer_) lock = std::unique_lock<std::mutex>(visualizer_->physicsMutex());
+#endif
+        const double timestep = cycle_time_us_ / 1e6;
+        if (std::abs(m_->opt.timestep - timestep) > 1e-12) {
+            std::cout << "[INFO] Aligning model timestep " << m_->opt.timestep
+                      << " s to PDO cycle " << timestep << " s\n";
+        }
+        m_->opt.timestep = timestep;
+        mj_forward(m_, d_);
     }
 
     // 2. Parse hardware_config.yaml (PDO names + transform params)
@@ -370,7 +402,11 @@ bool MujocoSimulator::initialize() {
     rocos::atomicStore(bus.status_valid, 1u);  // Virtual online count only.
     // No physical identity, link, WKC or DC measurements in the simulator.
 
-    if (!visualize_) {
+    {
+#ifdef ROCOS_MUJOCO_ENABLE_VISUALIZATION
+        std::unique_lock<std::mutex> lock;
+        if (visualizer_) lock = std::unique_lock<std::mutex>(visualizer_->physicsMutex());
+#endif
         writeSensorData();
     }
 
@@ -414,7 +450,6 @@ void MujocoSimulator::run(double duration_sec) {
 
         auto cycle_dur = std::chrono::microseconds(
             static_cast<long long>(cycle_time_us_));
-        std::vector<double> vis_pos;
 
         while (visualizer_->isRunning() && sim_time_ < end_time) {
             auto t0 = std::chrono::steady_clock::now();
@@ -423,15 +458,11 @@ void MujocoSimulator::run(double duration_sec) {
             // 必须在锁内执行，防止渲染线程同时访问 d_（mj_forward）。
             {
                 std::lock_guard<std::mutex> lk(visualizer_->physicsMutex());
+                if (!visualizer_->isRunning()) break;
                 step();
             }
-
-            // 将当前关节位置发送给渲染线程用于显示
-            // qpos 以 m_->nq（广义坐标数）为界；球关节/自由关节等 nq > nv
-            vis_pos.resize(m_->nq);
-            for (int i = 0; i < m_->nq; ++i)
-                vis_pos[i] = d_->qpos[i];
-            visualizer_->writeCommand(vis_pos, {}, {});
+            // The render thread reads the authoritative mjData under this
+            // same lock. Never copy a stale display pose back into physics.
 
             auto elapsed = std::chrono::duration_cast<
                 std::chrono::microseconds>(
@@ -517,27 +548,82 @@ bool MujocoSimulator::loadHardwareConfig(const std::string &yaml_path) {
                 j.slave_id   = id;
                 j.joint_name = yamlGetStr(node, "joint_name",
                                           "joint_" + std::to_string(id));
-                // Transform params
-                if (node["transform"]) {
-                    auto &t = node["transform"];
-                    j.cnt_per_unit    = yamlGetDouble(t, "cnt_per_unit", 1.0);
-                    j.torque_per_unit = yamlGetDouble(t, "torque_per_unit", 1.0);
-                    j.ratio           = yamlGetDouble(t, "ratio", 1.0);
-                    j.offset_pos_cnt  = yamlGetInt(t, "offset_pos_cnt", 0);
+                // Match rocos-app's current PDO units. Require the encoder
+                // scale explicitly so a legacy/typo field cannot silently
+                // cause a 1 count/rad simulator.
+                const auto t = node["transform"];
+                const auto invalid = [&](const std::string& reason) {
+                    throw std::invalid_argument(j.joint_name + ": " + reason);
+                };
+                if (!t.IsMap()) invalid("transform must be a mapping with pos_per_unit");
+                std::unordered_set<std::string> transform_keys;
+                for (const auto& item : t) {
+                    const auto key = item.first.as<std::string>();
+                    if (key == "cnt_per_unit")
+                        invalid("transform.cnt_per_unit was renamed to pos_per_unit");
+                    if (key != "pos_per_unit" && key != "vel_per_unit" &&
+                        key != "torque_per_unit" && key != "load_torque_per_unit" &&
+                        key != "ratio" && key != "offset_pos_cnt" &&
+                        key != "user_unit_name" && key != "sensor_torque")
+                        invalid("unknown transform field: " + key);
+                    if (!transform_keys.insert(key).second)
+                        invalid("duplicate transform field: " + key);
+                }
+                if (!t["pos_per_unit"]) invalid("transform.pos_per_unit is required");
+                j.pos_per_unit = t["pos_per_unit"].as<double>();
+                j.vel_per_unit = yamlGetDouble(t, "vel_per_unit", j.pos_per_unit);
+                j.torque_per_unit = yamlGetDouble(t, "torque_per_unit", 1.0);
+                j.load_torque_per_unit = yamlGetDouble(t, "load_torque_per_unit", 1.0);
+                j.ratio = yamlGetDouble(t, "ratio", 1.0);
+                j.offset_pos_cnt = yamlGetInt(t, "offset_pos_cnt", 0);
+                for (double scale : {j.pos_per_unit, j.vel_per_unit, j.ratio,
+                                     j.torque_per_unit, j.load_torque_per_unit,
+                                     j.pos_per_unit * j.ratio, j.vel_per_unit * j.ratio}) {
+                    if (!std::isfinite(scale) || scale == 0.0)
+                        invalid("transform scales must be finite and nonzero");
+                }
+                const auto torque_source = yamlGetStr(node, "torque_source", "load_torque");
+                if (torque_source != "load_torque" && torque_source != "secondary_position")
+                    invalid("invalid torque_source: " + torque_source);
+                j.torque_from_secondary = torque_source == "secondary_position";
+                if (const auto sensor = t["sensor_torque"]; sensor.IsDefined()) {
+                    if (!sensor.IsMap() || sensor.size() != 2 ||
+                        !sensor["offset_mv"] || !sensor["nm_per_mv"])
+                        invalid("sensor_torque requires offset_mv and nm_per_mv");
+                    j.sensor_offset_mv = sensor["offset_mv"].as<double>();
+                    j.sensor_nm_per_mv = sensor["nm_per_mv"].as<double>();
+                    if (!std::isfinite(j.sensor_offset_mv) ||
+                        !std::isfinite(j.sensor_nm_per_mv) || j.sensor_nm_per_mv == 0.0)
+                        invalid("sensor_torque requires finite values and nonzero nm_per_mv");
+                    j.sensor_torque_calibrated = true;
                 }
                 // Build PDO layout from YAML inputs/outputs sections
                 j.pdo = buildPdoLayout("driver", node);
 
                 // Resolve MuJoCo joint indices
-                j.mj_joint_qpos = mj_name2id(m_, mjOBJ_JOINT,
-                                             j.joint_name.c_str());
-                if (j.mj_joint_qpos >= 0)
-                    j.mj_joint_dof = m_->jnt_dofadr[j.mj_joint_qpos];
+                const int joint_id = mj_name2id(m_, mjOBJ_JOINT, j.joint_name.c_str());
+                if (joint_id < 0 ||
+                    (m_->jnt_type[joint_id] != mjJNT_HINGE && m_->jnt_type[joint_id] != mjJNT_SLIDE))
+                    invalid("expected a named hinge/slide joint in the model");
+                j.mj_joint_qpos = m_->jnt_qposadr[joint_id];
+                j.mj_joint_dof = m_->jnt_dofadr[joint_id];
+                for (int actuator = 0; actuator < m_->nu; ++actuator) {
+                    if (m_->actuator_trntype[actuator] == mjTRN_JOINT &&
+                        m_->actuator_trnid[2 * actuator] == joint_id) {
+                        if (j.mj_actuator >= 0) invalid("multiple actuators for joint");
+                        j.mj_actuator = actuator;
+                    }
+                }
+                if (j.mj_actuator < 0) invalid("no joint actuator in model");
 
                 joints_.push_back(j);
                 std::cout << "  Drive: slave=" << id
                           << " joint=" << j.joint_name
-                          << " mj_id=" << j.mj_joint_qpos
+                          << " mj_id=" << joint_id
+                          << " pos_per_unit=" << j.pos_per_unit
+                          << " vel_per_unit=" << j.vel_per_unit
+                          << " torque_per_unit=" << j.torque_per_unit
+                          << " load_torque_per_unit=" << j.load_torque_per_unit
                           << " pdo_in=" << j.pdo.input_size << "B"
                           << " pdo_out=" << j.pdo.output_size << "B\n";
 
@@ -565,8 +651,8 @@ bool MujocoSimulator::loadHardwareConfig(const std::string &yaml_path) {
                           << " ao=" << io.ao_channels << "\n";
             }
         }
-    } catch (const YAML::Exception &e) {
-        std::cerr << "\033[1;31m[ERROR]\033[0m YAML parse: " << e.what() << "\n";
+    } catch (const std::exception &e) {
+        std::cerr << "\033[1;31m[ERROR]\033[0m Hardware configuration: " << e.what() << "\n";
         return false;
     }
     return true;
@@ -723,15 +809,17 @@ void MujocoSimulator::readCommands() {
 void MujocoSimulator::applyControl() {
     for (auto &j : joints_) {
         int dof = j.mj_joint_dof;
+        const int qpos = j.mj_joint_qpos;
+        const int actuator = j.mj_actuator;
         if (dof < 0 || dof >= m_->nv) continue;
 
         if (!j.cia.isEnabled()) {
             // ---- 未使能：锁死或待在原地 ----
             if (!j.hold_valid) {
-                j.hold_position = d_->qpos[dof];
+                j.hold_position = d_->qpos[qpos];
                 j.hold_valid    = true;
             }
-            d_->ctrl[dof] = j.hold_position;
+            d_->ctrl[actuator] = j.hold_position;
             if (dof < m_->nv) d_->qfrc_applied[dof] = 0.0;
             j.pos_integral = 0.0;  // 下使能时清零积分器
             continue;
@@ -758,14 +846,14 @@ void MujocoSimulator::applyControl() {
             //  1. ctrl = target → 执行器 kp=20000, kv=500 负责动态跟踪
             //  2. qfrc_applied = qfrc_bias → 前馈抵消重力（执行器静态出力→0）
             //  3. qfrc_applied += KI*∫error → 积分补偿前馈残差
-            double tp = cntToUnit(j.target_position, j.cnt_per_unit,
+            double tp = cntToUnit(j.target_position, j.pos_per_unit,
                                   j.ratio, j.offset_pos_cnt);
-            d_->ctrl[dof] = tp;
+            d_->ctrl[actuator] = tp;
 
             // ---- 重力前馈 + 积分修正 -------------------------------------
             //  qfrc_bias 直接抵消重力 → 执行器不需产生静态力 → 零残差。
             //  积分仅补偿前馈与真实重力之间的小差异（建模误差等）。
-            double actual = d_->qpos[dof];
+            double actual = d_->qpos[qpos];
             double error  = tp - actual;
             double dt     = cycle_time_us_ / 1e6;
 
@@ -776,29 +864,29 @@ void MujocoSimulator::applyControl() {
         }
         case 9: { // CSV — 速度控制
             // 目标速度通过 qfrc_applied 实现：用阻尼差跟踪目标速度
-            double tv = cntToUnit(j.target_velocity, j.cnt_per_unit,
+            double tv = cntToUnit(j.target_velocity, j.vel_per_unit,
                                   j.ratio, 0);
             double verr = tv - d_->qvel[dof];
             constexpr double KV = 100.0;  // 速度跟踪增益
             d_->qfrc_applied[dof] = KV * verr;
             // actuator 以当前位置为目标，不额外发力
-            d_->ctrl[dof] = d_->qpos[dof];
+            d_->ctrl[actuator] = d_->qpos[qpos];
             break;
         }
         case 10: { // CST — 力矩控制
             double tt = torqueToUnit(j.target_torque, j.torque_per_unit);
             d_->qfrc_applied[dof] = tt;
             // actuator 以当前位置为目标，不额外发力
-            d_->ctrl[dof] = d_->qpos[dof];
+            d_->ctrl[actuator] = d_->qpos[qpos];
             break;
         }
         default:
             // 未知模式：待在原地
             if (!j.hold_valid) {
-                j.hold_position = d_->qpos[dof];
+                j.hold_position = d_->qpos[qpos];
                 j.hold_valid    = true;
             }
-            d_->ctrl[dof] = j.hold_position;
+            d_->ctrl[actuator] = j.hold_position;
             if (dof < m_->nv) d_->qfrc_applied[dof] = 0.0;
             update_hold_position = false;
             break;
@@ -806,7 +894,7 @@ void MujocoSimulator::applyControl() {
 
         // 持续更新锁死位置
         if (update_hold_position) {
-            j.hold_position = d_->qpos[dof];
+            j.hold_position = d_->qpos[qpos];
             j.hold_valid    = true;
         }
     }
@@ -876,15 +964,24 @@ void MujocoSimulator::writeSensorData() {
         char *base = in + j.pd_input_base;
         int   dof  = j.mj_joint_dof;
 
-        double q    = (dof >= 0) ? d_->qpos[dof] : 0.0;
+        double q    = (dof >= 0) ? d_->qpos[j.mj_joint_qpos] : 0.0;
         double qdot = (dof >= 0) ? d_->qvel[dof] : 0.0;
         // 总力矩 = 执行器力 + 外部施加力。CSP 模式使用仿真侧 PID 通过
         // qfrc_applied 施力（ctrl 被中和），CSV/CST 同理。求和覆盖所有模式。
         double tau  = (dof >= 0) ? (d_->qfrc_actuator[dof] + d_->qfrc_applied[dof]) : 0.0;
 
-        int32_t pc = unitToCnt(q,    j.cnt_per_unit, j.ratio, j.offset_pos_cnt, true);
-        int32_t vc = unitToCnt(qdot, j.cnt_per_unit, j.ratio, j.offset_pos_cnt);
-        int16_t tc = static_cast<int16_t>(tau * j.torque_per_unit);
+        int32_t pc = unitToCnt(q, j.pos_per_unit, j.ratio, j.offset_pos_cnt, true);
+        // Velocity has its own scale and no position-zero offset.
+        int32_t vc = unitToCnt(qdot, j.vel_per_unit, j.ratio, 0, true);
+        int16_t tc = encodeTorqueCount<int16_t>(tau * j.torque_per_unit);
+        int16_t lc = encodeTorqueCount<int16_t>(tau * j.load_torque_per_unit);
+        int32_t secondary = pc;
+        if (j.sensor_torque_calibrated) {
+            secondary = encodeTorqueCount<int32_t>(
+                j.sensor_offset_mv + tau / j.sensor_nm_per_mv);
+        } else if (j.torque_from_secondary) {
+            secondary = encodeTorqueCount<int32_t>(tau * j.load_torque_per_unit);
+        }
 
         auto off = [&](const char *key) {
             return j.pdo.findOffset(key, true);
@@ -900,8 +997,8 @@ void MujocoSimulator::writeSensorData() {
         W(position_actual_value,    pc,                int32_t);
         W(velocity_actual_value,    vc,     int32_t);
         W(torque_actual_value,      tc,     int16_t);
-        W(load_torque_value,        tc,     int16_t);
-        W(secondary_position_value, pc,     int32_t);
+        W(load_torque_value,        lc,     int16_t);
+        W(secondary_position_value, secondary, int32_t);
         W(secondary_velocity_value, vc,     int32_t);
         W(digital_inputs,           0,      int32_t);
         W(digital_outputs,          0,      int32_t);
@@ -989,14 +1086,14 @@ void MujocoSimulator::updateCycleStats() {
 // Unit conversion helpers
 // ==========================================================================
 
-double MujocoSimulator::cntToUnit(double cnt, double cnt_per_unit,
+double MujocoSimulator::cntToUnit(double cnt, double counts_per_unit,
                                    double ratio, int32_t offset_pos_cnt) const {
-    return (static_cast<double>(cnt) - offset_pos_cnt) / cnt_per_unit / ratio;
+    return (static_cast<double>(cnt) - offset_pos_cnt) / counts_per_unit / ratio;
 }
 
-int32_t MujocoSimulator::unitToCnt(double unit, double cnt_per_unit,
+int32_t MujocoSimulator::unitToCnt(double unit, double counts_per_unit,
                                     double ratio, int32_t offset_pos_cnt, bool nearest) const {
-    const double raw = unit * cnt_per_unit * ratio;
+    const double raw = unit * counts_per_unit * ratio;
     const double count = (nearest ? std::round(raw) : std::trunc(raw)) + offset_pos_cnt;
     if (!std::isfinite(count) || count < std::numeric_limits<int32_t>::min() ||
         count > std::numeric_limits<int32_t>::max())

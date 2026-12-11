@@ -110,7 +110,7 @@ visualize: true
 - Talon 需保留 `hardware_config: ../hardware.yaml`；省略时仍按旧规则读取模型同目录的 `hardware_config.yaml`。
 - `duration_sec: -1` 持续运行；正值限定运行时长；`0` 仅初始化，但仍会创建共享内存等运行资源。
 
-`cycle_time_us` 不会覆盖 MJCF 的 `option.timestep`。需要控制时间与物理时间一致时，应自行对齐两者，例如 1000 μs 对应 0.001 s。详细规则见 [启动配置规范](docs/config.md)。
+初始化时将 MuJoCo 运行时 `option.timestep` 与 `cycle_time_us / 1000000` 对齐（1000 μs 对应 0.001 s），不改写模型文件。驱动配置使用 `pos_per_unit`、`vel_per_unit`、`torque_per_unit`、`load_torque_per_unit`，拒绝旧版 `cnt_per_unit`。详见 [启动配置规范](docs/config.md) 和 [硬件配置规范](docs/hardware_config.md)。
 
 ### 4. 启动仿真
 
